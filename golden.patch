@@ -1,0 +1,227 @@
+diff --git a/airflow-core/src/airflow/api_fastapi/app.py b/airflow-core/src/airflow/api_fastapi/app.py
+index 337d09b2ce..58cfb15708 100644
+--- a/airflow-core/src/airflow/api_fastapi/app.py
++++ b/airflow-core/src/airflow/api_fastapi/app.py
+@@ -29,7 +29,6 @@ from airflow.api_fastapi.core_api.app import (
+     init_config,
+     init_error_handlers,
+     init_flask_plugins,
+-    init_middlewares,
+     init_ui_plugins,
+     init_views,
+ )
+@@ -100,7 +99,6 @@ def create_app(apps: str = "all") -> FastAPI:
+         init_ui_plugins(app)
+         init_views(app)  # Core views need to be the last routes added - it has a catch all route
+         init_error_handlers(app)
+-        init_middlewares(app)
+ 
+     init_config(app)
+ 
+diff --git a/airflow-core/src/airflow/api_fastapi/auth/managers/base_auth_manager.py b/airflow-core/src/airflow/api_fastapi/auth/managers/base_auth_manager.py
+index a06f3799a4..d57dd3cdc3 100644
+--- a/airflow-core/src/airflow/api_fastapi/auth/managers/base_auth_manager.py
++++ b/airflow-core/src/airflow/api_fastapi/auth/managers/base_auth_manager.py
+@@ -142,15 +142,12 @@ class BaseAuthManager(Generic[T], LoggingMixin, metaclass=ABCMeta):
+         """
+         return None
+ 
+-    def refresh_user(self, *, user: T) -> T | None:
++    def get_url_refresh(self) -> str | None:
+         """
+-        Refresh the user if needed.
+-
+-        By default, does nothing. Some auth managers might need to refresh the user to, for instance,
+-        refresh some tokens that are needed to communicate with a service/tool.
++        Return the URL to refresh the authentication token.
+ 
+-        This method is called by every single request, it must be lightweight otherwise the overall API
+-        server latency will increase.
++        This is used to refresh the authentication token when it expires.
++        The default implementation returns None, which means that the auth manager does not support refresh token.
+         """
+         return None
+ 
+diff --git a/airflow-core/src/airflow/api_fastapi/auth/middlewares/__init__.py b/airflow-core/src/airflow/api_fastapi/auth/middlewares/__init__.py
+deleted file mode 100644
+index 217e5db960..0000000000
+--- a/airflow-core/src/airflow/api_fastapi/auth/middlewares/__init__.py
++++ /dev/null
+@@ -1,17 +0,0 @@
+-#
+-# Licensed to the Apache Software Foundation (ASF) under one
+-# or more contributor license agreements.  See the NOTICE file
+-# distributed with this work for additional information
+-# regarding copyright ownership.  The ASF licenses this file
+-# to you under the Apache License, Version 2.0 (the
+-# "License"); you may not use this file except in compliance
+-# with the License.  You may obtain a copy of the License at
+-#
+-#   http://www.apache.org/licenses/LICENSE-2.0
+-#
+-# Unless required by applicable law or agreed to in writing,
+-# software distributed under the License is distributed on an
+-# "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+-# KIND, either express or implied.  See the License for the
+-# specific language governing permissions and limitations
+-# under the License.
+diff --git a/airflow-core/src/airflow/api_fastapi/auth/middlewares/refresh_token.py b/airflow-core/src/airflow/api_fastapi/auth/middlewares/refresh_token.py
+deleted file mode 100644
+index 5705d14ba9..0000000000
+--- a/airflow-core/src/airflow/api_fastapi/auth/middlewares/refresh_token.py
++++ /dev/null
+@@ -1,75 +0,0 @@
+-#
+-# Licensed to the Apache Software Foundation (ASF) under one
+-# or more contributor license agreements.  See the NOTICE file
+-# distributed with this work for additional information
+-# regarding copyright ownership.  The ASF licenses this file
+-# to you under the Apache License, Version 2.0 (the
+-# "License"); you may not use this file except in compliance
+-# with the License.  You may obtain a copy of the License at
+-#
+-#   http://www.apache.org/licenses/LICENSE-2.0
+-#
+-# Unless required by applicable law or agreed to in writing,
+-# software distributed under the License is distributed on an
+-# "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+-# KIND, either express or implied.  See the License for the
+-# specific language governing permissions and limitations
+-# under the License.
+-from __future__ import annotations
+-
+-from fastapi import HTTPException, Request
+-from fastapi.responses import JSONResponse
+-from starlette.middleware.base import BaseHTTPMiddleware
+-
+-from airflow.api_fastapi.app import get_auth_manager
+-from airflow.api_fastapi.auth.managers.base_auth_manager import COOKIE_NAME_JWT_TOKEN
+-from airflow.api_fastapi.auth.managers.models.base_user import BaseUser
+-from airflow.api_fastapi.core_api.security import resolve_user_from_token
+-from airflow.configuration import conf
+-
+-
+-class JWTRefreshMiddleware(BaseHTTPMiddleware):
+-    """
+-    Middleware to handle JWT token refresh.
+-
+-    This middleware:
+-    1. Extracts JWT token from cookies and build the user from the token
+-    2. Calls ``refresh_user`` method from auth manager with the user
+-    3. If ``refresh_user`` returns a user, generate a JWT token based upon this user and send it in the
+-       response as cookie
+-    """
+-
+-    async def dispatch(self, request: Request, call_next):
+-        new_user = None
+-        current_token = request.cookies.get(COOKIE_NAME_JWT_TOKEN)
+-        try:
+-            if current_token:
+-                new_user = await self._refresh_user(current_token)
+-                if new_user:
+-                    request.state.user = new_user
+-
+-            response = await call_next(request)
+-
+-            if new_user:
+-                # If we created a new user, serialize it and set it as a cookie
+-                new_token = get_auth_manager().generate_jwt(new_user)
+-                secure = bool(conf.get("api", "ssl_cert", fallback=""))
+-                response.set_cookie(
+-                    COOKIE_NAME_JWT_TOKEN,
+-                    new_token,
+-                    httponly=True,
+-                    secure=secure,
+-                    samesite="lax",
+-                )
+-        except HTTPException as exc:
+-            # If any HTTPException is raised during user resolution or refresh, return it as response
+-            return JSONResponse(status_code=exc.status_code, content={"detail": exc.detail})
+-        return response
+-
+-    @staticmethod
+-    async def _refresh_user(current_token: str) -> BaseUser | None:
+-        try:
+-            user = await resolve_user_from_token(current_token)
+-        except HTTPException:
+-            return None
+-        return get_auth_manager().refresh_user(user=user)
+diff --git a/airflow-core/src/airflow/api_fastapi/core_api/app.py b/airflow-core/src/airflow/api_fastapi/core_api/app.py
+index 1f370f5844..7a68d2e3a9 100644
+--- a/airflow-core/src/airflow/api_fastapi/core_api/app.py
++++ b/airflow-core/src/airflow/api_fastapi/core_api/app.py
+@@ -182,14 +182,6 @@ def init_error_handlers(app: FastAPI) -> None:
+         app.add_exception_handler(handler.exception_cls, handler.exception_handler)
+ 
+ 
+-def init_middlewares(app: FastAPI) -> None:
+-    from airflow.api_fastapi.auth.middlewares.refresh_token import JWTRefreshMiddleware
+-
+-    app.add_middleware(JWTRefreshMiddleware)
+-    if conf.getboolean("core", "simple_auth_manager_all_admins"):
+-        from airflow.api_fastapi.auth.managers.simple.middleware import SimpleAllAdminMiddleware
+-
+-        app.add_middleware(SimpleAllAdminMiddleware)
+ 
+ 
+ def init_ui_plugins(app: FastAPI) -> None:
+diff --git a/airflow-core/src/airflow/api_fastapi/core_api/routes/public/auth.py b/airflow-core/src/airflow/api_fastapi/core_api/routes/public/auth.py
+index 103b88d4a3..62c17482c8 100644
+--- a/airflow-core/src/airflow/api_fastapi/core_api/routes/public/auth.py
++++ b/airflow-core/src/airflow/api_fastapi/core_api/routes/public/auth.py
+@@ -22,7 +22,7 @@ from fastapi.responses import RedirectResponse
+ from airflow.api_fastapi.auth.managers.base_auth_manager import COOKIE_NAME_JWT_TOKEN
+ from airflow.api_fastapi.common.router import AirflowRouter
+ from airflow.api_fastapi.core_api.openapi.exceptions import create_openapi_http_exception_doc
+-from airflow.api_fastapi.core_api.security import AuthManagerDep, is_safe_url
++from airflow.api_fastapi.core_api.security import is_safe_url
+ from airflow.configuration import conf
+ 
+ auth_router = AirflowRouter(tags=["Login"], prefix="/auth")
+@@ -32,9 +32,9 @@ auth_router = AirflowRouter(tags=["Login"], prefix="/auth")
+     "/login",
+     responses=create_openapi_http_exception_doc([status.HTTP_307_TEMPORARY_REDIRECT]),
+ )
+-def login(request: Request, auth_manager: AuthManagerDep, next: None | str = None) -> RedirectResponse:
++def login(request: Request, next: None | str = None) -> RedirectResponse:
+     """Redirect to the login URL depending on the AuthManager configured."""
+-    login_url = auth_manager.get_url_login()
++    login_url = request.app.state.auth_manager.get_url_login()
+ 
+     if next and not is_safe_url(next, request=request):
+         raise HTTPException(status_code=400, detail="Invalid or unsafe next URL")
+@@ -49,8 +49,9 @@ def login(request: Request, auth_manager: AuthManagerDep, next: None | str = Non
+     "/logout",
+     responses=create_openapi_http_exception_doc([status.HTTP_307_TEMPORARY_REDIRECT]),
+ )
+-def logout(request: Request, auth_manager: AuthManagerDep) -> RedirectResponse:
++def logout(request: Request) -> RedirectResponse:
+     """Logout the user."""
++    auth_manager = request.app.state.auth_manager
+     logout_url = auth_manager.get_url_logout()
+     if logout_url:
+         return RedirectResponse(logout_url)
+@@ -64,3 +65,23 @@ def logout(request: Request, auth_manager: AuthManagerDep) -> RedirectResponse:
+     )
+ 
+     return response
++
++
++@auth_router.get(
++    "/refresh",
++    responses=create_openapi_http_exception_doc([status.HTTP_307_TEMPORARY_REDIRECT]),
++)
++def refresh(request: Request, next: None | str = None) -> RedirectResponse:
++    """Refresh the authentication token."""
++    refresh_url = request.app.state.auth_manager.get_url_refresh()
++
++    if not refresh_url:
++        return RedirectResponse(f"{conf.get('api', 'base_url', fallback='/')}/auth/logout")
++
++    if next and not is_safe_url(next, request=request):
++        raise HTTPException(status_code=400, detail="Invalid or unsafe next URL")
++
++    if next:
++        refresh_url += f"?next={next}"
++
++    return RedirectResponse(refresh_url)
